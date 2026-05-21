@@ -220,7 +220,17 @@ function Read-DeviceField {
     if ([string]::IsNullOrWhiteSpace($r.Stdout)) {
         return [pscustomobject]@{ Value = ''; Status = 'empty'; Error = $null }
     }
-    return [pscustomobject]@{ Value = $r.Stdout; Status = 'ok'; Error = $null }
+
+    # hwver echoes the key with the value, e.g. "sn_PCT1234567", "wifimac=AA:BB:..",
+    # "pcbsn: PCB-001". Strip the field's own name from the front so only the
+    # real value is stored / written back.
+    $prefixPattern = "^$([regex]::Escape($Field.Name))[\s_=:]+"
+    $value = ($r.Stdout -replace $prefixPattern, '').Trim()
+
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        return [pscustomobject]@{ Value = ''; Status = 'empty'; Error = $null }
+    }
+    return [pscustomobject]@{ Value = $value; Status = 'ok'; Error = $null }
 }
 
 function Write-DeviceField {
