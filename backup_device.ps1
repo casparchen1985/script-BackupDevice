@@ -3,7 +3,7 @@
     Backup / restore Android device info (Cipherlab RK96 hwver fields) via adb.
 
 .DESCRIPTION
-    export        : Read fields from a connected userdebug device, save to <SN>-YYMMDD_HHmmss.xml.
+    export        : Read fields from a connected userdebug device, save to exported_xml/<SN>-YYMMDD_HHmmss.xml.
     import <xml>  : Read XML, write fields back to device.
     verify <xml>  : Compare XML vs current device values (no writes).
     All actions verify XML <-> device after operating.
@@ -13,7 +13,7 @@
 
 .PARAMETER XmlPath
     Required for import / verify. For export, output path is optional and
-    defaults to <SN>-YYMMDD_HHmmss.xml next to this script.
+    defaults to exported_xml/<SN>-YYMMDD_HHmmss.xml next to this script.
 
 .PARAMETER ConfigFile
     Path to fields config (default: device_fields.conf next to this script).
@@ -48,13 +48,13 @@ if (-not $ConfigFile) {
 
 function Show-Usage {
     Write-Host @"
-backup_device.ps1 - Cipherlab RK96 hwver backup/restore tool
+backup_device.ps1 - Cipherlab (RK96) hwver backup/restore tool
 
 USAGE
   backup_device.bat <action> [options]
 
 ACTIONS
-  export                  Read fields from device, save <SN>-YYMMDD_HHmmss.xml
+  export                  Read fields from device, save exported_xml/<SN>-YYMMDD_HHmmss.xml
   import  <xml_path>      Write fields from XML back to device
   verify  <xml_path>      Compare XML vs device, no writes
 
@@ -110,7 +110,7 @@ function Start-LogFile {
     }
     $safe = if ($InitialSn) { $InitialSn -replace '[\\/:*?"<>|]', '_' } else { 'PENDING' }
     $script:LogTimestamp = Get-Date -Format 'MMdd_HHmmss'
-    $script:LogPath = Join-Path $logsDir "backup-${safe}-$($script:LogTimestamp).txt"
+    $script:LogPath = Join-Path $logsDir "${safe}-${Action}-$($script:LogTimestamp).txt"
     $header = @(
         '=== backup_device.ps1 ===',
         "Started   : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
@@ -128,7 +128,7 @@ function Update-LogSn {
     if (-not $Sn -or -not $script:LogPath) { return }
     $safe = $Sn -replace '[\\/:*?"<>|]', '_'
     $dir = Split-Path -Parent $script:LogPath
-    $newPath = Join-Path $dir "backup-${safe}-$($script:LogTimestamp).txt"
+    $newPath = Join-Path $dir "${safe}-${Action}-$($script:LogTimestamp).txt"
     if ($newPath -eq $script:LogPath) { return }
     if (Test-Path -LiteralPath $newPath) {
         Add-LogLine "[INFO] Wanted to rename log to '$newPath' but it exists; keeping current name."
@@ -386,7 +386,11 @@ function Export-DeviceInfo {
         }
         $safeSn = $sn -replace '[\\/:*?"<>|]', '_'
         $stamp = Get-Date -Format 'yyMMdd_HHmmss'
-        $TargetPath = Join-Path $ScriptDir "$safeSn-$stamp.xml"
+        $exportDir = Join-Path $ScriptDir 'exported_xml'
+        if (-not (Test-Path -LiteralPath $exportDir)) {
+            New-Item -ItemType Directory -Path $exportDir -Force | Out-Null
+        }
+        $TargetPath = Join-Path $exportDir "$safeSn-$stamp.xml"
     }
 
     # Build XML document.

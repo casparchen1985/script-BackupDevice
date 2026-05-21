@@ -27,6 +27,7 @@ backup_device_RK96/
 ├── backup_device.bat       # CMD/PowerShell 共用入口
 ├── backup_device.ps1       # 主邏輯
 ├── device_fields.conf      # 欄位設定
+├── exported_xml/           # export 輸出的 XML（自動建立、被 .gitignore 排除）
 ├── logs/                   # 執行 log（自動建立、被 .gitignore 排除）
 ├── .gitignore
 └── README.md
@@ -37,18 +38,18 @@ backup_device_RK96/
 CMD 或 PowerShell 任一皆可：
 
 ```bat
-:: 備份目前裝置 → 自動輸出 <SN>-YYMMDD_HHmmss.xml 於腳本所在目錄
-:: 例：PCT1234567-260521_153045.xml
+:: 備份目前裝置 → 自動輸出 exported_xml/<SN>-YYMMDD_HHmmss.xml
+:: 例：exported_xml/PCT1234567-260521_153045.xml
 backup_device.bat export
 
-:: 指定輸出檔
+:: 指定輸出檔（路徑會照搬，不會塞進 exported_xml/）
 backup_device.bat export -XmlPath D:\backups\unit01.xml
 
 :: 從 XML 回寫至裝置
-backup_device.bat import PCT1234567-260521_153045.xml
+backup_device.bat import exported_xml\PCT1234567-260521_153045.xml
 
 :: 不寫入，只比對 XML 與裝置
-backup_device.bat verify PCT1234567-260521_153045.xml
+backup_device.bat verify exported_xml\PCT1234567-260521_153045.xml
 
 :: 多裝置時指定 adb serial
 backup_device.bat export -DeviceSerial 1234567890ABCDEF
@@ -132,7 +133,7 @@ buildver | getprop ro.build.display.id | echo readonly
 每次執行都會在 `logs/` 下建立獨立的 log：
 
 ```
-logs/backup-<SN>-MMDD_HHmmss.txt
+logs/<SN>-<action>-MMDD_HHmmss.txt   # action = export | import | verify
 ```
 
 - SN 未讀到時暫用 `PENDING`，讀到後 rename（timestamp 保持不變）

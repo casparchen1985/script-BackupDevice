@@ -1,5 +1,6 @@
 # Device backup outputs — per-unit hardware identity (SN/MAC/IMEI), do not commit
-/*.xml
+/exported_xml/
+*.xml
 
 # Runtime logs
 /logs/
