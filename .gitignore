@@ -1,0 +1,21 @@
+# Device backup outputs — per-unit hardware identity (SN/MAC/IMEI), do not commit
+/*.xml
+
+# Runtime logs
+/logs/
+
+# Local config overrides
+device_fields.local.conf
+
+# Windows
+Thumbs.db
+Desktop.ini
+*.lnk
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.bak
