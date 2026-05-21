@@ -29,8 +29,7 @@
 #>
 
 param(
-    [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('export', 'import', 'verify')]
+    [Parameter(Position = 0)]
     [string]$Action,
 
     [Parameter(Position = 1)]
@@ -46,6 +45,51 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ConfigFile) {
     $ConfigFile = Join-Path $ScriptDir 'device_fields.conf'
 }
+
+function Show-Usage {
+    Write-Host @"
+backup_device.ps1 - Cipherlab RK96 hwver backup/restore tool
+
+USAGE
+  backup_device.bat <action> [options]
+
+ACTIONS
+  export                  Read fields from device, save <SN>-YYMMDD_HHmmss.xml
+  import  <xml_path>      Write fields from XML back to device
+  verify  <xml_path>      Compare XML vs device, no writes
+
+EXAMPLES
+  backup_device.bat export
+  backup_device.bat export -XmlPath D:\backups\unit01.xml
+  backup_device.bat export -DeviceSerial 1234567890ABCDEF
+  backup_device.bat import PCT1234567-260521_153045.xml
+  backup_device.bat verify PCT1234567-260521_153045.xml
+
+OPTIONS
+  -XmlPath       <path>      XML file path (positional for import/verify)
+  -ConfigFile    <path>      Custom field config (default: device_fields.conf)
+  -DeviceSerial  <serial>    adb serial when multiple devices are attached
+
+EXIT CODES
+  0  ok                       1  completed with warnings/mismatch
+  2  adb not in PATH          3  device error (not connected / unauthorized)
+  4  config file error        5  xml file error
+  6  device is NOT userdebug/eng build
+"@
+}
+
+$ValidActions = @('export', 'import', 'verify')
+if (-not $Action) {
+    Show-Usage
+    exit 0
+}
+if ($ValidActions -notcontains $Action.ToLower()) {
+    Write-Host "[FAIL] Unknown action: '$Action'" -ForegroundColor Red
+    Write-Host ''
+    Show-Usage
+    exit 1
+}
+$Action = $Action.ToLower()
 
 # --- logging ---
 $script:LogPath = $null
