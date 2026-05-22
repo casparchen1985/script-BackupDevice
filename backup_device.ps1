@@ -37,7 +37,9 @@ param(
 
     [string]$ConfigFile,
 
-    [string]$DeviceSerial
+    [string]$DeviceSerial,
+
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,28 +59,33 @@ ACTIONS
   export                  Read fields from device, save exported_xml/<SN>-YYMMDD_HHmmss.xml
   import  <xml_path>      Write fields from XML back to device
   verify  <xml_path>      Compare XML vs device, no writes
+  show                    Read & print device fields to console only (no XML written)
 
 EXAMPLES
   backup_device.bat export
   backup_device.bat export -XmlPath D:\backups\unit01.xml
   backup_device.bat export -DeviceSerial 1234567890ABCDEF
   backup_device.bat import PCT1234567-260521_153045.xml
+  backup_device.bat import PCT1234567-260521_153045.xml -Force
   backup_device.bat verify PCT1234567-260521_153045.xml
+  backup_device.bat show
 
 OPTIONS
   -XmlPath       <path>      XML file path (positional for import/verify)
   -ConfigFile    <path>      Custom field config (default: device_fields.conf)
   -DeviceSerial  <serial>    adb serial when multiple devices are attached
+  -Force                     Bypass safety checks (e.g. SN mismatch on import)
 
 EXIT CODES
   0  ok                       1  completed with warnings/mismatch
   2  adb not in PATH          3  device error (not connected / unauthorized)
   4  config file error        5  xml file error
   6  device is NOT userdebug/eng build
+  7  safety check failed (e.g. SN mismatch on import; use -Force to override)
 "@
 }
 
-$ValidActions = @('export', 'import', 'verify')
+$ValidActions = @('export', 'import', 'verify', 'show')
 if (-not $Action) {
     Show-Usage
     exit 0
@@ -151,19 +158,41 @@ function Test-Adb {
     }
 }
 
-function Get-DeviceList {
+function Get-AdbDevices {
+    # Returns { Authorized = string[]; Other = [{ Serial; State }, ...] }.
+    # Non-'device' states (unauthorized/offline/recovery/...) are reported
+    # separately so the user knows why their device wasn't picked up.
     $out = & adb.exe devices 2>&1
-    $devs = @()
+    $authorized = New-Object System.Collections.Generic.List[string]
+    $other      = New-Object System.Collections.Generic.List[object]
     foreach ($line in $out) {
         $s = [string]$line
-        if ($s -match '^([\w\.\:\-]+)\s+device$') { $devs += $Matches[1] }
+        if ($s -match '^([\w\.\:\-]+)\s+(device|unauthorized|offline|recovery|sideload|bootloader|no permissions[^$]*)$') {
+            $serial = $Matches[1]
+            $state  = $Matches[2]
+            if ($state -eq 'device') {
+                $authorized.Add($serial) | Out-Null
+            } else {
+                $other.Add([pscustomobject]@{ Serial = $serial; State = $state }) | Out-Null
+            }
+        }
     }
-    return ,$devs
+    return [pscustomobject]@{
+        Authorized = $authorized.ToArray()
+        Other      = $other.ToArray()
+    }
 }
 
 function Select-Device {
     param([string]$Preferred)
-    $devs = Get-DeviceList
+    $info = Get-AdbDevices
+    $devs = $info.Authorized
+    if ($info.Other.Count -gt 0) {
+        Write-Warn "Ignored $($info.Other.Count) non-authorized device(s):"
+        foreach ($o in $info.Other) {
+            Write-Warn ("  {0}  [{1}]" -f $o.Serial, $o.State)
+        }
+    }
     if ($devs.Count -eq 0) {
         Write-Err "No authorized device. Check 'adb devices'."
         exit 3
@@ -301,7 +330,7 @@ function Test-UserdebugBuild {
     Write-Info "  ro.build.type = '$btype'   ro.debuggable = '$dbg'"
 
     if (-not $btype) {
-        Write-Err "Could not read ro.build.type — device unresponsive or adb broken."
+        Write-Err "Could not read ro.build.type -- device unresponsive or adb broken."
         exit 6
     }
     if ($btype -ne 'userdebug' -and $btype -ne 'eng') {
@@ -310,7 +339,7 @@ function Test-UserdebugBuild {
         Write-Err "Flash a userdebug image and retry."
         exit 6
     }
-    Write-Ok "Build is '$btype' — adb root supported."
+    Write-Ok "Build is '$btype' -- adb root supported."
 }
 
 function Get-DeviceSn {
@@ -334,7 +363,7 @@ function Ensure-AdbRoot {
     $joined = ($out | ForEach-Object { [string]$_ }) -join "`n"
     if ($joined -match '(?i)cannot run as root|production build') {
         Write-Warn "adb root rejected: $joined"
-        Write-Warn "Continuing without root — writes may fail if device is not userdebug."
+        Write-Warn "Continuing without root -- writes may fail if device is not userdebug."
         return
     }
     & adb.exe -s $Serial wait-for-device 2>&1 | Out-Null
@@ -343,12 +372,86 @@ function Ensure-AdbRoot {
 
 function Save-Xml {
     param([System.Xml.XmlDocument]$Doc, [string]$Path)
+    # Ensure target directory exists (covers user-supplied -XmlPath as well).
+    $parentDir = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrEmpty($parentDir) -and -not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
     $settings = New-Object System.Xml.XmlWriterSettings
     $settings.Indent = $true
     $settings.IndentChars = '  '
     $settings.Encoding = New-Object System.Text.UTF8Encoding($false)  # no BOM
     $writer = [System.Xml.XmlWriter]::Create($Path, $settings)
     try { $Doc.Save($writer) } finally { $writer.Close() }
+}
+
+# Status-aware comparison between an XML field record and a fresh device read.
+# Returns { Result = 'match'|'mismatch'|'skip'; Detail = string }.
+#   XML status=ok    : device must read 'ok' with same value
+#   XML status=empty : device must read 'empty' (skip if device errored)
+#   XML status=error : always skip (XML had no captured value to verify against)
+function Compare-XmlField {
+    param(
+        [string]$XmlStatus,
+        [string]$XmlValue,
+        [pscustomobject]$DeviceRead
+    )
+    $devStatus = $DeviceRead.Status
+    $devValue  = $DeviceRead.Value
+    if (-not $XmlStatus) { $XmlStatus = 'ok' }
+
+    if ($XmlStatus -eq 'error') {
+        return [pscustomobject]@{ Result = 'skip'; Detail = 'xml=<error>' }
+    }
+    if ($XmlStatus -eq 'empty') {
+        if ($devStatus -eq 'empty') { return [pscustomobject]@{ Result = 'match';    Detail = '(empty)' } }
+        if ($devStatus -eq 'error') { return [pscustomobject]@{ Result = 'skip';     Detail = "device=<error: $($DeviceRead.Error)>" } }
+        return [pscustomobject]@{ Result = 'mismatch'; Detail = "xml=<empty> device='$devValue'" }
+    }
+    # XML status='ok'
+    if ($devStatus -ne 'ok') {
+        return [pscustomobject]@{ Result = 'mismatch'; Detail = "xml='$XmlValue' device=<$devStatus>" }
+    }
+    if ($XmlValue -eq $devValue) {
+        return [pscustomobject]@{ Result = 'match'; Detail = $devValue }
+    }
+    return [pscustomobject]@{ Result = 'mismatch'; Detail = "xml='$XmlValue' device='$devValue'" }
+}
+
+# Warn about XML <fields> children that aren't in the active config -- those
+# get silently skipped by import/verify, which can mask data loss.
+function Show-XmlOnlyFields {
+    param([System.Xml.XmlNode]$FieldsNode, [array]$Fields)
+    $configNames = @($Fields | Select-Object -ExpandProperty Name)
+    $xmlOnly = New-Object System.Collections.Generic.List[string]
+    foreach ($child in $FieldsNode.ChildNodes) {
+        if ($child.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+        if ($configNames -notcontains $child.Name) {
+            $xmlOnly.Add($child.Name) | Out-Null
+        }
+    }
+    if ($xmlOnly.Count -gt 0) {
+        Write-Warn "XML has $($xmlOnly.Count) field(s) not in config (ignored): $($xmlOnly -join ', ')"
+    }
+}
+
+function Show-DeviceInfo {
+    param([string]$Serial, [array]$Fields)
+    Write-Info "Reading $($Fields.Count) field(s) from device $Serial (console only, no XML written) ..."
+    $errCount = 0
+    $okCount = 0
+    $emptyCount = 0
+    foreach ($f in $Fields) {
+        $r = Read-DeviceField -Serial $Serial -Field $f
+        switch ($r.Status) {
+            'ok'    { Write-Ok "$($f.Name) = $($r.Value)"; $okCount++ }
+            'empty' { Write-Warn "$($f.Name): (empty)"; $emptyCount++ }
+            'error' { Write-Warn "$($f.Name): read error -> $($r.Error)"; $errCount++ }
+        }
+    }
+    Write-Info ("Summary - ok: {0}, empty: {1}, error: {2}" -f $okCount, $emptyCount, $errCount)
+    if ($errCount -gt 0) { return 1 }
+    return 0
 }
 
 function Export-DeviceInfo {
@@ -386,12 +489,9 @@ function Export-DeviceInfo {
         }
         $safeSn = $sn -replace '[\\/:*?"<>|]', '_'
         $stamp = Get-Date -Format 'yyMMdd_HHmmss'
-        $exportDir = Join-Path $ScriptDir 'exported_xml'
-        if (-not (Test-Path -LiteralPath $exportDir)) {
-            New-Item -ItemType Directory -Path $exportDir -Force | Out-Null
-        }
-        $TargetPath = Join-Path $exportDir "$safeSn-$stamp.xml"
+        $TargetPath = Join-Path (Join-Path $ScriptDir 'exported_xml') "$safeSn-$stamp.xml"
     }
+    # Save-Xml ensures parent directory exists for both default and custom paths.
 
     # Build XML document.
     $doc = New-Object System.Xml.XmlDocument
@@ -436,11 +536,13 @@ function Export-DeviceInfo {
     $mismatch = New-Object System.Collections.Generic.List[string]
     foreach ($f in $Fields) {
         $node = $savedFields.SelectSingleNode($f.Name)
-        $xmlVal = if ($node) { $node.InnerText } else { '' }
+        if (-not $node) { continue }
+        $xmlStatus = $node.GetAttribute('status')
+        $xmlVal    = $node.InnerText
         $fresh = Read-DeviceField -Serial $Serial -Field $f
-        $devVal = $fresh.Value
-        if ($xmlVal -ne $devVal) {
-            $mismatch.Add("$($f.Name): xml='$xmlVal' device='$devVal'") | Out-Null
+        $cmp = Compare-XmlField -XmlStatus $xmlStatus -XmlValue $xmlVal -DeviceRead $fresh
+        if ($cmp.Result -eq 'mismatch') {
+            $mismatch.Add("$($f.Name): $($cmp.Detail)") | Out-Null
         }
     }
     if ($mismatch.Count -eq 0) {
@@ -455,7 +557,13 @@ function Export-DeviceInfo {
 }
 
 function Import-DeviceInfo {
-    param([string]$Serial, [array]$Fields, [string]$Path)
+    param(
+        [string]$Serial,
+        [array]$Fields,
+        [string]$Path,
+        [string]$DeviceSn,
+        [switch]$Force
+    )
 
     if (-not (Test-Path -LiteralPath $Path)) {
         Write-Err "XML not found: $Path"
@@ -471,6 +579,27 @@ function Import-DeviceInfo {
         Write-Err "Invalid XML: missing /device_info/fields."
         exit 5
     }
+
+    # SN safety: refuse to write XML belonging to a different unit unless -Force.
+    $xmlSn = $doc.DocumentElement.GetAttribute('sn')
+    if ($xmlSn -and $DeviceSn) {
+        if ($xmlSn -eq $DeviceSn) {
+            Write-Info "SN check passed: $DeviceSn"
+        } elseif ($Force) {
+            Write-Warn "SN MISMATCH: device='$DeviceSn' xml='$xmlSn' (continuing due to -Force)"
+        } else {
+            Write-Err "SN mismatch: device SN='$DeviceSn' vs XML sn='$xmlSn'."
+            Write-Err "This XML appears to belong to a different device."
+            Write-Err "Pass -Force to override (DANGEROUS: will overwrite this unit's identity)."
+            exit 7
+        }
+    } elseif (-not $xmlSn) {
+        Write-Warn "XML root has no 'sn' attribute; skipping SN match check."
+    } elseif (-not $DeviceSn) {
+        Write-Warn "Device SN unreadable; skipping SN match check."
+    }
+
+    Show-XmlOnlyFields -FieldsNode $fieldsNode -Fields $Fields
 
     Ensure-AdbRoot -Serial $Serial
 
@@ -508,29 +637,32 @@ function Import-DeviceInfo {
         }
     }
 
-    # Verify: re-read each field present in XML and compare.
+    # Verify: re-read each ok field present in XML and compare.
     Write-Info "Verifying device <-> XML ..."
     $mismatch = New-Object System.Collections.Generic.List[string]
     $verified = 0
     foreach ($f in $Fields) {
         $node = $fieldsNode.SelectSingleNode($f.Name)
         if (-not $node) { continue }
-        $status = $node.GetAttribute('status')
+        $xmlStatus = $node.GetAttribute('status')
+        if (-not $xmlStatus) { $xmlStatus = 'ok' }
+        # Only fields we actually attempted to write need verification.
+        if ($xmlStatus -ne 'ok') { continue }
         $expected = $node.InnerText
-        if (($status -and $status -ne 'ok') -or [string]::IsNullOrWhiteSpace($expected)) { continue }
+        if ([string]::IsNullOrWhiteSpace($expected)) { continue }
 
         $fresh = Read-DeviceField -Serial $Serial -Field $f
-        $actual = if ($fresh.Status -eq 'ok') { $fresh.Value } else { "<$($fresh.Status)>" }
-        if ($expected -eq $actual) {
-            Write-Ok "$($f.Name) verified = $actual"
+        $cmp = Compare-XmlField -XmlStatus 'ok' -XmlValue $expected -DeviceRead $fresh
+        if ($cmp.Result -eq 'match') {
+            Write-Ok "$($f.Name) verified = $($cmp.Detail)"
             $verified++
         } else {
-            Write-Err "$($f.Name): MISMATCH expected='$expected' actual='$actual'"
-            $mismatch.Add("$($f.Name): expected='$expected' actual='$actual'") | Out-Null
+            Write-Err "$($f.Name): MISMATCH $($cmp.Detail)"
+            $mismatch.Add("$($f.Name): $($cmp.Detail)") | Out-Null
         }
     }
 
-    Write-Info ("Summary — written: {0}, skipped: {1}, write_fail: {2}, verified: {3}, mismatch: {4}" -f `
+    Write-Info ("Summary - written: {0}, skipped: {1}, write_fail: {2}, verified: {3}, mismatch: {4}" -f `
         $written.Count, $skipped.Count, $writeFails.Count, $verified, $mismatch.Count)
 
     if ($writeFails.Count -eq 0 -and $mismatch.Count -eq 0) {
@@ -548,33 +680,48 @@ function Confirm-DeviceInfo {
         exit 5
     }
     $doc = New-Object System.Xml.XmlDocument
-    $doc.Load($Path)
+    try { $doc.Load($Path) } catch {
+        Write-Err "Failed to parse XML: $_"
+        exit 5
+    }
     $fieldsNode = $doc.SelectSingleNode('/device_info/fields')
     if (-not $fieldsNode) {
         Write-Err "Invalid XML: missing /device_info/fields."
         exit 5
     }
+
+    Show-XmlOnlyFields -FieldsNode $fieldsNode -Fields $Fields
+
     Write-Info "Comparing $Path <-> device $Serial ..."
-    $diff = New-Object System.Collections.Generic.List[string]
-    $match = 0
+    $diff    = New-Object System.Collections.Generic.List[string]
+    $match   = 0
+    $skipped = 0
     foreach ($f in $Fields) {
         $node = $fieldsNode.SelectSingleNode($f.Name)
         if (-not $node) {
             Write-Warn "$($f.Name): missing in XML"
             continue
         }
-        $expected = $node.InnerText
+        $xmlStatus = $node.GetAttribute('status')
+        $xmlVal    = $node.InnerText
         $fresh = Read-DeviceField -Serial $Serial -Field $f
-        $actual = if ($fresh.Status -eq 'ok') { $fresh.Value } else { "<$($fresh.Status)>" }
-        if ($expected -eq $actual) {
-            Write-Ok "$($f.Name) = $actual"
-            $match++
-        } else {
-            Write-Err "$($f.Name): xml='$expected' device='$actual'"
-            $diff.Add($f.Name) | Out-Null
+        $cmp = Compare-XmlField -XmlStatus $xmlStatus -XmlValue $xmlVal -DeviceRead $fresh
+        switch ($cmp.Result) {
+            'match' {
+                Write-Ok "$($f.Name) = $($cmp.Detail)"
+                $match++
+            }
+            'skip' {
+                Write-Warn "$($f.Name): skipped ($($cmp.Detail))"
+                $skipped++
+            }
+            'mismatch' {
+                Write-Err "$($f.Name): $($cmp.Detail)"
+                $diff.Add($f.Name) | Out-Null
+            }
         }
     }
-    Write-Info "Match: $match, Differ: $($diff.Count)"
+    Write-Info "Match: $match, Differ: $($diff.Count), Skipped: $skipped"
     if ($diff.Count -eq 0) { return 0 }
     return 1
 }
@@ -601,11 +748,14 @@ try {
         }
         'import' {
             if (-not $XmlPath) { Write-Err "import requires <xml_path>"; $exitCode = 1; break }
-            $exitCode = Import-DeviceInfo -Serial $Serial -Fields $Fields -Path $XmlPath
+            $exitCode = Import-DeviceInfo -Serial $Serial -Fields $Fields -Path $XmlPath -DeviceSn $DeviceSn -Force:$Force
         }
         'verify' {
             if (-not $XmlPath) { Write-Err "verify requires <xml_path>"; $exitCode = 1; break }
             $exitCode = Confirm-DeviceInfo -Serial $Serial -Fields $Fields -Path $XmlPath
+        }
+        'show' {
+            $exitCode = Show-DeviceInfo -Serial $Serial -Fields $Fields
         }
     }
 } finally {

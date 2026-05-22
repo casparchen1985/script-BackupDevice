@@ -8,10 +8,11 @@ Cipherlab (RK96) 硬體識別欄位的備份／回寫工具。
 | 動作 | 說明 |
 | --- | --- |
 | `export` | 從連線中的裝置讀取設定的欄位，輸出 `<SN>-YYMMDD_HHmmss.xml` |
-| `import <xml>` | 讀取 XML，將欄位回寫至裝置 |
+| `import <xml>` | 讀取 XML，將欄位回寫至裝置（會先比對 SN，必要時用 `-Force` 跳過） |
 | `verify <xml>` | 比對 XML 與裝置目前值，純讀取不寫入 |
+| `show` | 讀取裝置欄位並列印到 console，不產生 XML、不寫入裝置 |
 
-所有動作完成後都會重新讀取裝置並與 XML 逐欄位比對。
+`export` / `import` 完成後會重新讀取裝置並與 XML 逐欄位比對；`verify` 本身就是比對。
 
 ## 需求
 
@@ -42,14 +43,20 @@ CMD 或 PowerShell 任一皆可：
 :: 例：exported_xml/PCT1234567-260521_153045.xml
 backup_device.bat export
 
-:: 指定輸出檔（路徑會照搬，不會塞進 exported_xml/）
+:: 指定輸出檔（路徑會照搬；父資料夾若不存在會自動建立）
 backup_device.bat export -XmlPath D:\backups\unit01.xml
 
-:: 從 XML 回寫至裝置
+:: 從 XML 回寫至裝置（會先比對裝置 SN 與 XML 內 sn 屬性）
 backup_device.bat import exported_xml\PCT1234567-260521_153045.xml
+
+:: SN 不一致時，必須加 -Force 才會繼續寫入
+backup_device.bat import other_unit.xml -Force
 
 :: 不寫入，只比對 XML 與裝置
 backup_device.bat verify exported_xml\PCT1234567-260521_153045.xml
+
+:: 只查詢、不產生 XML、不寫入
+backup_device.bat show
 
 :: 多裝置時指定 adb serial
 backup_device.bat export -DeviceSerial 1234567890ABCDEF
@@ -58,7 +65,24 @@ backup_device.bat export -DeviceSerial 1234567890ABCDEF
 backup_device.bat export -ConfigFile custom_fields.conf
 ```
 
-未指定 `-DeviceSerial` 且連接多台裝置時，腳本會列出清單請使用者輸入編號。
+- 未指定 `-DeviceSerial` 且連接多台 *authorized* 裝置時，腳本會列出清單請使用者輸入編號
+- 若有 `unauthorized` / `offline` / `recovery` 等非 authorized 狀態的裝置存在，會以 `[WARN]` 列出，協助判斷為何裝置沒被偵測到
+
+### 從 PowerShell 呼叫（推薦）
+
+若主要從 PowerShell 使用，直接跑 `.ps1` 可以完全跳過 cmd shell，輸出最乾淨：
+
+```powershell
+# 直接呼叫
+.\backup_device.ps1 show
+
+# 若執行原則受限，明確 bypass
+powershell -ExecutionPolicy Bypass -File .\backup_device.ps1 export
+```
+
+> **AutoRun noise 警告**：在某些機器上，CMD 啟動時會執行 `HKCU\Software\Microsoft\Command Processor\AutoRun`。若該值被誤設為 PowerShell 語法（例如 `[Console]::OutputEncoding = ...`），CMD 跑 `.bat` 之前會印一行錯誤到 stderr。這個訊息**無法從 .bat 內部抑制**（AutoRun 比腳本內容更早執行）。  
+> 解法：1) 修正 / 清空該 registry 值；或 2) 直接用上述 PowerShell 用法繞過 cmd。  
+> 注意：本工具的 exit code 不會受此影響（`.bat` 使用 `endlocal & exit %RC%` 顯式重設 errorlevel）。
 
 ## 欄位設定（device_fields.conf）
 
@@ -122,11 +146,17 @@ buildver | getprop ro.build.display.id | echo readonly
 
 欄位 `status` 屬性：
 
-| 值 | 意義 | Import 行為 |
-| --- | --- | --- |
-| `ok` | 正常讀取到非空值 | 寫入 |
-| `empty` | 讀取成功但內容為空 | 跳過 |
-| `error` | 讀取失敗（含 `error` 屬性記錄原因） | 跳過 |
+| 值 | 意義 | Import 行為 | Verify 行為 |
+| --- | --- | --- | --- |
+| `ok` | 正常讀取到非空值 | 寫入 | 裝置必須也是 `ok` 且值相同才算 match |
+| `empty` | 讀取成功但內容為空 | 跳過 | 裝置也讀到空 → match；有值 → mismatch；error → skip |
+| `error` | 讀取失敗（含 `error` 屬性記錄原因） | 跳過 | 一律 skip（XML 沒有可比對的值）|
+
+> Verify 對 `status` 的處理在 v2 之前不一致，會把 `status="empty"` 的欄位誤判 mismatch。`export` 收尾 verify、`import` 收尾 verify、`verify` 三條路徑現已共用 `Compare-XmlField`。
+
+### XML 多餘欄位
+
+`import` / `verify` 只會處理 config 中列出的欄位。若 XML 還有 config 沒列的欄位，會在開頭以 `[WARN]` 列出被忽略的欄位名，避免靜默丟資料。
 
 ## 執行 Log
 
@@ -153,6 +183,7 @@ logs/<SN>-<action>-MMDD_HHmmss.txt   # action = export | import | verify
 | `4` | 設定檔不存在或無有效欄位 |
 | `5` | XML 不存在或解析失敗 |
 | `6` | 裝置非 userdebug/eng build |
+| `7` | 安全檢查失敗（目前僅 import 時裝置 SN ≠ XML sn；需加 `-Force` 才能跳過） |
 
 ## Edge Case 處理
 
@@ -161,9 +192,13 @@ logs/<SN>-<action>-MMDD_HHmmss.txt   # action = export | import | verify
 - **裝置非 userdebug**：顯示 `ro.build.type` 後直接 `exit 6`
 - **adb root 被拒**：顯示警告後續行，由 hwver 自行回報權限
 - **多裝置連接**：列表請使用者選擇
+- **非 authorized 狀態裝置**（unauthorized / offline / recovery / sideload / bootloader 等）：以 `[WARN]` 列出但不納入選擇清單
 - **XML 缺欄位 / 欄位值空**：跳過該欄位並警告
+- **XML 有 config 以外的欄位**：開頭 `[WARN]` 列出，避免靜默丟資料
+- **裝置 SN ≠ XML sn**（import）：預設 `exit 7` 拒絕寫入，加 `-Force` 才繼續
 - **寫入失敗**：log 中標記，繼續處理下一欄位，最終 verify 會偵測差異
 - **SN 含特殊字元**：filename 中將 `\/:*?"<>|` 替換為 `_`
+- **`-XmlPath` 父資料夾不存在**（export）：自動 `mkdir`
 
 ## 安全提醒
 
