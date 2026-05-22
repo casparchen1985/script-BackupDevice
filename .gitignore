@@ -20,3 +20,6 @@ Desktop.ini
 *.swo
 *~
 *.bak
+
+# Claude Code local settings / artifacts
+.claude/
